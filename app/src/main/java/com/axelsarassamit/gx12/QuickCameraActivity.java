@@ -69,6 +69,7 @@ public final class QuickCameraActivity extends ComponentActivity {
     }
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] grants) {
         super.onRequestPermissionsResult(code, permissions, grants);
+        if (code == 52) { shoot(); return; }
         if (code != 51) return;
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED ||
             (Build.VERSION.SDK_INT <= 28 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)) {
@@ -76,8 +77,9 @@ public final class QuickCameraActivity extends ComponentActivity {
         } startCamera();
     }
     private void startCamera() {
+        if (isFinishing() || isDestroyed()) return;
         com.google.common.util.concurrent.ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(this);
-        future.addListener(() -> { try { provider = future.get(); bind(); } catch (Exception e) { status.setText("Camera unavailable. Close other camera apps and try again."); } }, ContextCompat.getMainExecutor(this));
+        future.addListener(() -> { if (isFinishing() || isDestroyed()) return; try { provider = future.get(); bind(); } catch (Exception e) { if (!isFinishing() && !isDestroyed()) status.setText("Camera unavailable. Close other camera apps and try again."); } }, ContextCompat.getMainExecutor(this));
     }
     private void bind() {
         if (provider == null || recording != null) return;

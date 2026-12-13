@@ -91,6 +91,8 @@ public class MainActivity extends android.app.Activity {
     private Button dashButton;
     private DashRideControls dashControls;
     private DashRecordingClient.StatusListener dashStatusListener;
+    private DashRecordingClient.Listener dashPreview;
+    private android.app.Dialog messageReaderDialog;
     private long dashRecordingRequestedAt;
     private boolean dashRecordingConfirmed;
     private boolean dashRecordingStatusFresh;
@@ -102,7 +104,7 @@ public class MainActivity extends android.app.Activity {
     private boolean pendingDashAutoOpen;
     private int dashAutoOpenPollCount;
     private final Runnable dashAutoOpenPoll = () -> pollDashAutoOpen();
-    private File downloadedApk;
+    private volatile File downloadedApk;
     private volatile HttpURLConnection activeUpdateConnection;
     private volatile long updateDeadline;
     private boolean checkingUpdate;
@@ -277,8 +279,12 @@ public class MainActivity extends android.app.Activity {
 
     @Override protected void onDestroy() {
         cancelDashAutoOpen();
-        DashRecordingClient.finishPreview();
-        DashRecordingClient.clearStatusListener();
+        if (!(this instanceof SetupActivity)) {
+            DashRecordingClient.finishPreview(dashPreview);
+            DashRecordingClient.clearStatusListener(dashStatusListener);
+        }
+        if (dashControls != null) { dashControls.dismiss(); dashControls = null; }
+        if (messageReaderDialog != null) { messageReaderDialog.dismiss(); messageReaderDialog = null; }
         handler.removeCallbacksAndMessages(null);
         if (headsetMic != null) headsetMic.release();
         pendingHeadsetVoice = null;
@@ -757,6 +763,8 @@ public class MainActivity extends android.app.Activity {
     private void showFullMessage() {
         GX12NotificationListener.NotificationPreview item = displayedMessage();
         android.app.Dialog reader = new android.app.Dialog(this);
+        messageReaderDialog = reader;
+        reader.setOnDismissListener(dialog -> { if (messageReaderDialog == reader) messageReaderDialog = null; });
         reader.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
         LinearLayout page = new LinearLayout(this); page.setOrientation(LinearLayout.VERTICAL);
         page.setBackgroundColor(RideStyle.BACKGROUND);
@@ -1485,7 +1493,7 @@ public class MainActivity extends android.app.Activity {
             @Override public void onDashSettings() { openDashSettings(); }
             @Override public void onDismiss() {
                 DashRecordingClient.cancelPendingStart();
-                DashRecordingClient.finishPreview();
+                DashRecordingClient.finishPreview(dashPreviewListener());
                 if (dashControls != null) dashControls = null;
             }
         });
@@ -1493,7 +1501,8 @@ public class MainActivity extends android.app.Activity {
     }
 
     private DashRecordingClient.Listener dashPreviewListener() {
-        return new DashRecordingClient.Listener() {
+        if (dashPreview != null) return dashPreview;
+        dashPreview = new DashRecordingClient.Listener() {
             @Override public boolean previewVisible() {
                 return dashControls != null && dashControls.previewVisible()
                     && activityResumed && !isFinishing() && !isDestroyed();
@@ -1513,6 +1522,7 @@ public class MainActivity extends android.app.Activity {
                 dashControls.refresh();
             }
         };
+        return dashPreview;
     }
 
     private void showDashRecordingPreview() {
@@ -1875,7 +1885,7 @@ public class MainActivity extends android.app.Activity {
                 String actualHash = sha256(partial); if (!actualHash.equalsIgnoreCase(expectedHash)) throw new SecurityException("The downloaded APK failed its SHA-256 check.");
                 verifyUpdateArchive(partial, localCode, releaseCode);
                 File apk = new File(updateDir, BuildConfig.UPDATE_ASSET);
-                java.nio.file.Files.move(partial.toPath(), apk.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                java.nio.file.Files.move(partial.toPath(), apk.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
                 partial = null;
 
                 downloadedApk = apk; showUpdateMessage("Version " + tag + " is ready. Android will ask you to approve installation.");
@@ -1912,15 +1922,26 @@ public class MainActivity extends android.app.Activity {
             throw new java.io.IOException("Update cancelled or timed out.");
     }
 
-    private JSONObject getJson(String address) throws Exception { HttpURLConnection c = openConnection(address); c.setRequestProperty("Accept", "application/vnd.github+json"); try (InputStream in = c.getInputStream()) { return new JSONObject(readText(in)); } finally { c.disconnect(); } }
+    private JSONObject getJson(String address) throws Exception { HttpURLConnection c = openConnection(address); try (InputStream in = c.getInputStream()) { return new JSONObject(readText(in)); } finally { c.disconnect(); } }
     private String downloadText(String address) throws Exception { HttpURLConnection c = openConnection(address); try (InputStream in = c.getInputStream()) { return readText(in); } finally { c.disconnect(); } }
-    private HttpURLConnection openConnection(String address) throws Exception { checkUpdateTransfer(); URL url = new URL(address); if (!"https".equals(url.getProtocol())) throw new SecurityException("Updates require HTTPS."); HttpURLConnection c = (HttpURLConnection) url.openConnection(); activeUpdateConnection = c; c.setConnectTimeout(15000); c.setReadTimeout(15000); c.setInstanceFollowRedirects(true); c.setRequestProperty("User-Agent", "RideDeck-Android"); return c; }
+    private HttpURLConnection openConnection(String address) throws Exception {
+        for(int redirects=0;redirects<=5;redirects++) {
+            checkUpdateTransfer();URL url=ReleaseUrlPolicy.validate(address,REPOSITORY);HttpURLConnection c=(HttpURLConnection)url.openConnection();
+            c.setConnectTimeout(15000);c.setReadTimeout(15000);c.setInstanceFollowRedirects(false);c.setRequestProperty("User-Agent","RideDeck-Android");
+            if("api.github.com".equalsIgnoreCase(url.getHost()))c.setRequestProperty("Accept","application/vnd.github+json");
+            activeUpdateConnection=c;int code=c.getResponseCode();
+            if(code==301||code==302||code==303||code==307||code==308){String location=c.getHeaderField("Location");c.disconnect();activeUpdateConnection=null;if(location==null)throw new java.io.IOException("Update redirect did not include a destination.");address=new URL(url,location).toString();continue;}
+            if(code!=200){c.disconnect();activeUpdateConnection=null;throw new java.io.IOException("GitHub update returned HTTP "+code+".");}
+            return c;
+        }
+        throw new java.io.IOException("Too many update redirects.");
+    }
     private String readText(InputStream input) throws Exception { java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream(); byte[] buffer = new byte[4096]; int n; while ((n = input.read(buffer)) != -1) { checkUpdateTransfer(); if (out.size() + n > UpdatePolicy.MAX_TEXT_BYTES) throw new java.io.IOException("Update response is too large."); out.write(buffer, 0, n); } return out.toString("UTF-8"); }
-    private String findHash(String checksums, String filename) { for (String line : checksums.split("\\r?\\n")) { String[] f = line.trim().split("\\s+"); if (f.length >= 2 && f[1].replaceFirst("^\\*", "").equals(filename)) return f[0]; } throw new IllegalStateException("No SHA-256 checksum was published for the APK."); }
+    private String findHash(String checksums, String filename) { for (String line : checksums.split("\\r?\\n")) { String[] f = line.trim().split("\\s+"); if (f.length == 2 && f[1].replaceFirst("^\\*", "").equals(filename) && f[0].matches("[a-fA-F0-9]{64}")) return f[0]; } throw new IllegalStateException("No valid SHA-256 checksum was published for the APK."); }
     private void downloadFile(String address, File target) throws Exception { HttpURLConnection c = openConnection(address); try (InputStream in = c.getInputStream(); FileOutputStream out = new FileOutputStream(target)) { byte[] buffer = new byte[8192]; int count; long total = 0; while ((count = in.read(buffer)) != -1) { checkUpdateTransfer(); total += count; if (total > UpdatePolicy.MAX_APK_BYTES) throw new java.io.IOException("Update APK is too large."); out.write(buffer, 0, count); } } finally { c.disconnect(); } }
     private String sha256(File file) throws Exception { MessageDigest d = MessageDigest.getInstance("SHA-256"); try (InputStream in = new java.io.FileInputStream(file)) { byte[] b = new byte[8192]; int n; while ((n = in.read(b)) != -1) d.update(b, 0, n); } StringBuilder s = new StringBuilder(); for (byte v : d.digest()) s.append(String.format(Locale.ROOT, "%02x", v & 0xff)); return s.toString(); }
     private boolean canInstallPackages() { return Build.VERSION.SDK_INT < 26 || getPackageManager().canRequestPackageInstalls(); }
-    private void openInstaller(File apk) { try { Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".apkprovider", apk); Intent i = new Intent(Intent.ACTION_INSTALL_PACKAGE); i.setDataAndType(uri, "application/vnd.android.package-archive"); i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION); if (downloadedApk != null && downloadedApk.equals(apk)) downloadedApk = null; startActivity(i); } catch (Exception e) { showUpdateMessage("Could not open Android’s installer: " + safeMessage(e)); } }
+    private void openInstaller(File apk) { try { Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".apkprovider", apk); Intent i = new Intent(Intent.ACTION_VIEW); i.setDataAndType(uri, "application/vnd.android.package-archive"); i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION); if (downloadedApk != null && downloadedApk.equals(apk)) downloadedApk = null; startActivity(i); } catch (Exception e) { showUpdateMessage("Could not open Android’s installer: " + safeMessage(e)); } }
     private void showUpdateMessage(String message) { runOnUiThread(() -> { if (!isFinishing() && !isDestroyed() && updateStatus != null) updateStatus.setText(message); }); }
     private String safeMessage(Exception error) { String m = error.getMessage(); return m == null || m.isBlank() ? error.getClass().getSimpleName() : m; }
     private String appVersion() { try { PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0); return info.versionName + " (" + info.versionCode + ")"; } catch (Exception ignored) { return "unknown"; } }

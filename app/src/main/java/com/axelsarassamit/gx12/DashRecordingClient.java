@@ -13,6 +13,7 @@ import android.graphics.BitmapFactory;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.Message;
 import android.os.Messenger;
@@ -36,6 +37,8 @@ public final class DashRecordingClient {
     private static final long START_FOCUS_WAIT_MS = 1000L;
     static final String START_CANCELLED_MESSAGE = "Dash start cancelled. Tap Start or Resume to try again.";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    private static final HandlerThread IO_THREAD = startIoThread();
+    private static final Handler IO = new Handler(IO_THREAD.getLooper());
     private static Context app;
     private static WeakReference<Activity> permissionActivity = new WeakReference<>(null);
     private static Messenger remote;
@@ -56,6 +59,20 @@ public final class DashRecordingClient {
     private static int pendingWhat;
     private static Listener listener;
     private static WeakReference<StatusListener> statusListener = new WeakReference<>(null);
+    private static final Runnable statusRebind = () -> {
+        synchronized (DashRecordingClient.class) {
+            Activity activity = statusActivity.get();
+            StatusListener target = statusListener.get();
+            if (statusTrackingRequested && activity != null && !activity.isFinishing() && !activity.isDestroyed()
+                    && target != null && target.visible() && !bound && remote == null) bindForStatus(activity);
+        }
+    };
+
+    private static HandlerThread startIoThread() {
+        HandlerThread thread = new HandlerThread("RideDeck-Dash-client-io");
+        thread.start();
+        return thread;
+    }
 
     public interface Listener {
         boolean previewVisible();
@@ -69,7 +86,7 @@ public final class DashRecordingClient {
 
     private static final Runnable startFocusRetry = DashRecordingClient::retryStartWhenVisible;
 
-    private static final Runnable requestTimeout = () -> {
+    private static final Runnable requestTimeout = () -> { synchronized (DashRecordingClient.class) {
         if (!requestPending) return;
         int expiredWhat = pendingWhat;
         requestPending = false;
@@ -86,7 +103,7 @@ public final class DashRecordingClient {
             notifyStatus(false, false, false, "Dash recording status is unavailable.");
         }
         MAIN.postDelayed(DashRecordingClient::scheduleNextPoll, 1000L);
-    };
+    }};
 
     private static void clearStartGesture() {
         MAIN.removeCallbacks(startFocusRetry);
@@ -119,7 +136,7 @@ public final class DashRecordingClient {
         scheduleStartFocusRetry();
     }
 
-    private static void retryStartWhenVisible() {
+    private static synchronized void retryStartWhenVisible() {
         if (!startGesturePending || startSent || recordingStartSent) return;
         Activity origin = startGestureActivity.get();
         Listener preview = listener;
@@ -183,7 +200,7 @@ public final class DashRecordingClient {
         MAIN.removeCallbacks(requestTimeout);
     }
 
-    private static final Runnable poll = () -> {
+    private static final Runnable poll = () -> { synchronized (DashRecordingClient.class) {
         Listener target = listener;
         if (!DashRecordingProtocol.shouldPoll(statusTrackingRequested, remote != null, requestPending,
                 target != null && target.previewVisible(), false)) return;
@@ -199,9 +216,9 @@ public final class DashRecordingClient {
             notifyListener(false, false, false, "Dash preview connection was lost.", null, null);
             MAIN.postDelayed(DashRecordingClient::scheduleNextPoll, 1000L);
         }
-    };
+    }};
 
-    private static final Runnable statusPoll = () -> {
+    private static final Runnable statusPoll = () -> { synchronized (DashRecordingClient.class) {
         StatusListener target = statusListener.get();
         if (!DashRecordingProtocol.shouldPoll(statusTrackingRequested, remote != null, requestPending,
                 false, target != null && target.visible())) return;
@@ -217,9 +234,9 @@ public final class DashRecordingClient {
             notifyStatus(false, false, false, "Dash recording status is unavailable.");
             MAIN.postDelayed(DashRecordingClient::scheduleNextPoll, 1000L);
         }
-    };
+    }};
 
-    private static void scheduleNextPoll() {
+    private static synchronized void scheduleNextPoll() {
         Listener preview = listener;
         StatusListener status = statusListener.get();
         boolean previewVisible = preview != null && preview.previewVisible();
@@ -329,12 +346,13 @@ public final class DashRecordingClient {
         };
         try {
             // Called only from the visible host Activity after an explicit recording choice.
-            bound = app.bindService(intent, connection, flags);
-            if (!bound) { clearStartGesture(); notifyListener(false, false, false, Build.VERSION.SDK_INT < 30
+            ServiceConnection attempted = connection;
+            bound = app.bindService(intent, attempted, flags);
+            if (!bound) { cleanupFailedBind(attempted); clearStartGesture(); notifyListener(false, false, false, Build.VERSION.SDK_INT < 30
                     ? "Dash background camera access is unavailable on this Android version."
                     : "Dash recording service is unavailable. Update Dash and try again.", null, null); }
         } catch (RuntimeException error) {
-            bound = false;
+            cleanupFailedBind(connection);
             clearStartGesture();
             notifyListener(false, false, false, Build.VERSION.SDK_INT < 30
                     ? "Dash background camera access is unavailable on this Android version."
@@ -350,7 +368,7 @@ public final class DashRecordingClient {
         final long currentRequestId = requestId;
         requestPending = true;
         pendingWhat = what;
-        request.replyTo = new Messenger(new Handler(Looper.getMainLooper()) {
+        request.replyTo = new Messenger(new Handler(IO.getLooper()) {
             @Override public void handleMessage(Message response) {
                 if (!DashRecordingProtocol.isCurrentResponse(currentRequestId, pendingRequestId,
                         what, pendingWhat, requestPending, response.what)) return;
@@ -584,10 +602,12 @@ public final class DashRecordingClient {
             @Override public void onNullBinding(ComponentName name) { recoverAfterBindingLoss(); }
         };
         try {
-            bound = app.bindService(intent, connection, flags);
+            ServiceConnection attempted = connection;
+            bound = app.bindService(intent, attempted, flags);
+            if (!bound) cleanupFailedBind(attempted);
             if (!bound) notifyStatus(false, false, false, "Dash recording status is unavailable.", false);
         } catch (RuntimeException error) {
-            bound = false;
+            cleanupFailedBind(connection);
             notifyStatus(false, false, false, "Dash recording status is unavailable.", false);
         }
     }
@@ -608,17 +628,33 @@ public final class DashRecordingClient {
                 try { context.unbindService(lost); } catch (RuntimeException ignored) { }
             }
             notifyStatus(false, false, false, "Dash recording status is unavailable.", false);
-            Activity activity = statusActivity.get();
             StatusListener status = statusListener.get();
-            if (statusTrackingRequested && activity != null && status != null && status.visible())
-                MAIN.postDelayed(() -> bindForStatus(activity), 1000L);
+            if (statusTrackingRequested && statusActivity.get() != null && status != null && status.visible()) {
+                MAIN.removeCallbacks(statusRebind);
+                MAIN.postDelayed(statusRebind, 1000L);
+            }
         }
+    }
+
+    private static void cleanupFailedBind(ServiceConnection attempted) {
+        Context context = app;
+        if (attempted != null && context != null) {
+            try { context.unbindService(attempted); } catch (RuntimeException ignored) { }
+        }
+        if (connection == attempted) connection = null;
+        bound = false;
+        remote = null;
     }
 
     public static synchronized void clearStatusListener() {
         statusListener.clear();
         statusActivity.clear();
         MAIN.removeCallbacks(statusPoll);
+        MAIN.removeCallbacks(statusRebind);
+    }
+
+    public static synchronized void clearStatusListener(StatusListener owner) {
+        if (statusListener.get() == owner) clearStatusListener();
     }
 
     public static synchronized boolean cancelPendingStart() {
@@ -670,6 +706,10 @@ public final class DashRecordingClient {
         scheduleNextPoll();
     }
 
+    public static synchronized void finishPreview(Listener owner) {
+        if (listener == owner) finishPreview();
+    }
+
     public static synchronized void end(Context context) {
         finishPreview();
         accepted = false;
@@ -689,5 +729,6 @@ public final class DashRecordingClient {
         statusListener.clear();
         statusActivity.clear();
         MAIN.removeCallbacks(statusPoll);
+        MAIN.removeCallbacks(statusRebind);
     }
 }

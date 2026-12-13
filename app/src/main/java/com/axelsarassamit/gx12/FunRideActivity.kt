@@ -32,6 +32,8 @@ class FunRideActivity : Activity() {
     private var status:TextView?=null
     private var busy=false
     private var mapDialog:Dialog?=null
+    private val locationHandler=Handler(mainLooper)
+    private val locationTimeout=Runnable { stopLocation() }
     private val draft by lazy{getSharedPreferences("fun_ride",MODE_PRIVATE)}
     private val routeFile get()=File(filesDir,"fun-ride-options.json")
     private fun dp(n:Int)=(n*resources.displayMetrics.density).toInt()
@@ -143,8 +145,11 @@ class FunRideActivity : Activity() {
         if(origin==null){
             status?.text="Waiting for a fresh location. Move outdoors or choose a starting place."
             if(listener==null){val l=object:LocationListener{override fun onLocationChanged(location:Location){if(current()!=null){stopLocation();status?.text="Location ready. Tap Find rides."}}};listener=l
-                runCatching{getSystemService(LocationManager::class.java).requestLocationUpdates(LocationManager.GPS_PROVIDER,1000,0f,l)}
-                Handler(mainLooper).postDelayed({stopLocation()},20000)};return
+                val fine=checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)==PackageManager.PERMISSION_GRANTED
+                val manager=getSystemService(LocationManager::class.java)
+                val provider=if(fine) LocationManager.GPS_PROVIDER else LocationManager.NETWORK_PROVIDER
+                runCatching{manager.requestLocationUpdates(provider,1000,0f,l)}
+                locationHandler.removeCallbacks(locationTimeout);locationHandler.postDelayed(locationTimeout,20000)};return
         }
         busy=true;val token=++generation;save();form()
         // Snapshot every control before work begins; editing invalidates the whole result.
@@ -193,6 +198,7 @@ class FunRideActivity : Activity() {
         page.addView(button("Change plan"){routes=emptyList();cancel();form()});setContentView(page);update()
     }
     private fun expandedMap() {
+        if(mapDialog?.isShowing==true)return
         val dialog=Dialog(this,android.R.style.Theme_Material_NoActionBar_Fullscreen);mapDialog=dialog
         val full=page();val view=FunRideMap(this);full.addView(view,LinearLayout.LayoutParams(-1,0,1f))
         val tools=LinearLayout(this);listOf("−" to {view.step(-1)},"Fit" to {view.fit()},"+" to {view.step(1)},"Done" to {dialog.dismiss()}).forEach{(label,action)->tools.addView(button(label,action),LinearLayout.LayoutParams(0,dp(64),1f))};full.addView(tools)
@@ -218,8 +224,8 @@ class FunRideActivity : Activity() {
         minutes=j.optInt("minutes",60).takeIf{it in listOf(30,60,90,120,180,240,360)}?:60;bearing=j.optInt("bearing",0).takeIf{it in listOf(0,90,180,270)}?:0
         motorway=j.optBoolean("motorway",true);toll=j.optBoolean("toll",true);ferry=j.optBoolean("ferry",false);dirt=j.optBoolean("dirt",true);fewer=j.optBoolean("fewer",false);curves=j.optInt("curves",0).coerceIn(0,2)
         j.optJSONObject("labels")?.let{labels->labels.keys().forEach{key->placeLabels[key]=labels.optString(key).take(100)}}}
-    private fun stopLocation(){listener?.let{runCatching{getSystemService(LocationManager::class.java).removeUpdates(it)}};listener=null}
+    private fun stopLocation(){locationHandler.removeCallbacks(locationTimeout);listener?.let{runCatching{getSystemService(LocationManager::class.java).removeUpdates(it)}};listener=null}
     private fun cancel(){generation++;busy=false;stopLocation()}
     override fun onSaveInstanceState(out:Bundle){save();out.putBoolean("overview",routes.isNotEmpty());out.putInt("selected",selected);super.onSaveInstanceState(out)}
-    override fun onDestroy(){cancel();mapDialog?.dismiss();map?.close();worker.shutdownNow();super.onDestroy()}
+    override fun onDestroy(){locationHandler.removeCallbacksAndMessages(null);cancel();mapDialog?.dismiss();map?.close();worker.shutdownNow();super.onDestroy()}
 }

@@ -82,18 +82,26 @@ class RideFilesActivity:Activity() {
         summary?.let { s ->
             val text=recap(s);page.addView(label(text,18f))
             if(s.track.count>=2)page.addView(trackPreview(s.track),LinearLayout.LayoutParams(-1,dp(220)))
-            action("Share recap text") { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text),"Share ride recap")) }
+            action("Share recap text") { openExternal(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT,text),"Share ride recap")) }
             if(s.track.count>=2) {
                 action("Save GPX track") {
-                    startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/gpx+xml").putExtra(Intent.EXTRA_TITLE,"RideDeck-track.gpx"),2)
+                    launchDocument(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("application/gpx+xml").putExtra(Intent.EXTRA_TITLE,"RideDeck-track.gpx"),2)
                 }
                 action("Share GPX track") { shareTrack(s.track) }
             } else page.addView(label("No GPS track is available for this ride.",16f))
         }
-        action("Import GPX file") { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1) }
+        action("Import GPX file") { launchDocument(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"),1) }
         action("Back") { finish() }
         status=label(message,16f);page.addView(status)
         setContentView(ScrollView(this).apply{addView(page)})
+    }
+    private fun openExternal(intent:Intent) {
+        runCatching { startActivity(intent) }.onFailure { status.text="No compatible app is available to share this item." }
+    }
+    private fun launchDocument(intent:Intent,request:Int) {
+        runCatching { startActivityForResult(intent,request) }.onFailure {
+            status.text=if(request==1)"Could not open the file picker." else "Could not open the save dialog."
+        }
     }
     private fun shareTrack(track:RideTrack) {
         working=true;showPage("Preparing GPX…")
