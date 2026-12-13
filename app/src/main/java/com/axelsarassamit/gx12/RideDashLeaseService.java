@@ -35,6 +35,7 @@ public final class RideDashLeaseService extends Service {
     private volatile boolean stopping;
     private volatile boolean stopSent;
     private volatile int latestStartId;
+    private boolean inForeground;
     private String lastNotificationText;
 
     private final Runnable renewTask = new Runnable() {
@@ -85,6 +86,7 @@ public final class RideDashLeaseService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         latestStartId = startId;
+        if (!ensureForeground()) return START_NOT_STICKY;
         String action = intent == null ? null : intent.getAction();
         long generation = intent == null ? 0L : intent.getLongExtra(EXTRA_GENERATION, 0L);
         if (generation != 0L && generation != commandGeneration.get()) {
@@ -106,6 +108,7 @@ public final class RideDashLeaseService extends Service {
                 });
             } else stopSelfResult(startId);
             stopForeground(Service.STOP_FOREGROUND_REMOVE);
+            inForeground = false;
             return START_NOT_STICKY;
         }
         if (!ACTION_START.equals(action)) {
@@ -116,17 +119,6 @@ public final class RideDashLeaseService extends Service {
         stopping = false;
         stopSent = false;
         ridePreferences().edit().putBoolean(RideSessionState.PREF_DASH_LEASE_ACCEPTED, false).apply();
-        try {
-            int foregroundType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC : 0;
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification("Ride session active."),
-                foregroundType);
-        } catch (RuntimeException error) {
-            serviceRequested = false;
-            pausePersistedRide();
-            stopSelf(startId);
-            return START_NOT_STICKY;
-        }
         if (worker != null) {
             worker.removeCallbacks(renewTask);
             worker.post(renewTask);
@@ -146,7 +138,9 @@ public final class RideDashLeaseService extends Service {
     @Override public void onTimeout(int startId, int foregroundServiceType) {
         DashRecordingClient.end(this);
         pausePersistedRide();
-        requestStop();
+        serviceRequested = false;
+        if (inForeground) { stopForeground(Service.STOP_FOREGROUND_REMOVE); inForeground = false; }
+        stopSelf(startId);
     }
 
     @Override public void onDestroy() {
@@ -170,7 +164,10 @@ public final class RideDashLeaseService extends Service {
         if (stopping) return;
         stopping = true;
         final int stopId = latestStartId;
-        if (worker == null) { stopSelf(); return; }
+        if (worker == null) {
+            if (inForeground) { stopForeground(Service.STOP_FOREGROUND_REMOVE); inForeground = false; }
+            stopSelf(); return;
+        }
         worker.removeCallbacks(renewTask);
         worker.post(() -> {
             if (latestStartId != stopId) return;
@@ -178,6 +175,7 @@ public final class RideDashLeaseService extends Service {
             new Handler(android.os.Looper.getMainLooper()).post(() -> {
                 if (latestStartId != stopId) return;
                 stopForeground(Service.STOP_FOREGROUND_REMOVE);
+                inForeground = false;
                 stopSelfResult(stopId);
             });
         });
@@ -222,9 +220,9 @@ public final class RideDashLeaseService extends Service {
         if (isStop) {
             ridePreferences().edit().putBoolean(RideSessionState.PREF_DASH_LEASE_ACCEPTED, false).apply();
         }
-        if (!isStop && !DashPackageVerifier.isInstalledAndSigned(this)) {
+        if (!DashPackageVerifier.isInstalledAndSigned(this)) {
             ridePreferences().edit().putBoolean(RideSessionState.PREF_DASH_LEASE_ACCEPTED, false).apply();
-            updateNotification("Ride session active. Signed RideDeck Dash is not installed.");
+            if (!isStop) updateNotification("Ride session active. Signed RideDeck Dash is not installed.");
             return;
         }
         try {
@@ -252,6 +250,22 @@ public final class RideDashLeaseService extends Service {
                 ridePreferences().edit().putBoolean(RideSessionState.PREF_DASH_LEASE_ACCEPTED, false).apply();
                 if (serviceRequested && !stopping) updateNotification("Dash connection unavailable. Open or update RideDeck Dash.");
             }
+        }
+    }
+
+    private boolean ensureForeground() {
+        if (inForeground) return true;
+        try {
+            int foregroundType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                ? ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC : 0;
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification("Ride session active."), foregroundType);
+            inForeground = true;
+            return true;
+        } catch (RuntimeException error) {
+            serviceRequested = false;
+            pausePersistedRide();
+            stopSelf();
+            return false;
         }
     }
 

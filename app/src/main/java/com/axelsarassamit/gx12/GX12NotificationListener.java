@@ -16,7 +16,7 @@ public final class GX12NotificationListener extends NotificationListenerService 
     public static volatile NotificationPreview activeCall;
     private static int visibleActivities;
     private static final java.util.LinkedHashMap<String,NotificationPreview> calls = new java.util.LinkedHashMap<>();
-    private static long lastCallRefresh;
+    private static volatile long lastCallRefresh;
     public static void refreshCallsIfDue() {
         GX12NotificationListener listener=connected; long now=android.os.SystemClock.elapsedRealtime();
         if(listener!=null && now-lastCallRefresh>=1500){lastCallRefresh=now;listener.refreshActive();}
@@ -76,7 +76,7 @@ public final class GX12NotificationListener extends NotificationListenerService 
         public boolean incoming;
         public int callType;
         public String callerName="";
-        public android.app.PendingIntent markRead;
+        public volatile android.app.PendingIntent markRead;
         public volatile ReplyAction reply;
         void refreshActions(NotificationPreview updated) {
             if (updated.open != null) open = updated.open;
@@ -124,11 +124,11 @@ public final class GX12NotificationListener extends NotificationListenerService 
                 .addExtras(input.getExtras());
             if (input.getAllowedDataTypes() != null) for (String type : input.getAllowedDataTypes()) builder.setAllowDataType(type, true);
             if (android.os.Build.VERSION.SDK_INT >= 29) {
-                switch (input.getEditChoicesBeforeSending()) {
-                    case android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_DISABLED: builder.setEditChoicesBeforeSending(android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_DISABLED); break;
-                    case android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_ENABLED: builder.setEditChoicesBeforeSending(android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_ENABLED); break;
-                    default: builder.setEditChoicesBeforeSending(android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_AUTO);
-                }
+                builder.setEditChoicesBeforeSending(ReplyActionPolicy.editChoicesMode(
+                    input.getEditChoicesBeforeSending(), input.getAllowFreeFormInput(),
+                    android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_ENABLED,
+                    android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_DISABLED,
+                    android.app.RemoteInput.EDIT_CHOICES_BEFORE_SENDING_AUTO));
             }
             inputs[i] = builder.build();
         }
@@ -190,7 +190,7 @@ public final class GX12NotificationListener extends NotificationListenerService 
         } catch (Exception error) { android.util.Log.w("RideDeckListener", "Listener recovery failed", error); }
     }
     public static void reloadSelected() { if (connected != null) connected.refreshActive(); }
-    @Override public void onDestroy() { if (connected == this) connected = null; synchronized(GX12NotificationListener.class){calls.clear();activeCall=null;} CallerAnnouncement.close(); RideQuietMode.refresh(this); super.onDestroy(); }
+    @Override public void onDestroy() { if (connected == this) connected = null; synchronized(GX12NotificationListener.class){calls.clear();activeCall=null;} CallerAnnouncement.close(); RideQuietMode.refresh(this); clearPreviews(); super.onDestroy(); }
 
     @Override public void onNotificationPosted(StatusBarNotification sbn) {
         try { consume(this,sbn); } catch (RuntimeException error) { android.util.Log.w("RideDeckCalls","Unsupported notification payload",error); }

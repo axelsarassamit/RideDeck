@@ -6,9 +6,12 @@ import app.pillion.core.RideTrackPoint
 import org.xmlpull.v1.XmlPullParser as X
 import java.io.*
 import java.time.Instant
+import java.time.OffsetDateTime
 
 internal object RideGpx {
     private const val MAX_BYTES=8_000_000
+    internal fun parseTimestamp(value: String): Long? = runCatching { OffsetDateTime.parse(value.trim()).toInstant().toEpochMilli() }.getOrNull()
+    internal fun parseCoordinate(value: String?, label: String): Double = requireNotNull(value) { "GPX point missing $label" }.toDouble()
     fun read(input:InputStream):RideTrack {
         val bytes=ByteArrayOutputStream();val buffer=ByteArray(8192)
         while(true) { check(!Thread.currentThread().isInterrupted);val n=input.read(buffer);if(n<0)break;require(bytes.size()+n<=MAX_BYTES);bytes.write(buffer,0,n) }
@@ -34,13 +37,14 @@ internal object RideGpx {
                         require(segments.size<10000);segments.add(mutableListOf());container=parser.depth;containerName=parser.name
                     } else if(container>0 && parser.depth==container+1 && parser.name==if(containerName=="rte")"rtept" else "trkpt") {
                         require(++count<=100000);pointDepth=parser.depth
-                        lat=parser.getAttributeValue(null,"lat").toDouble();lon=parser.getAttributeValue(null,"lon").toDouble();time=null;elevation=null
+                        lat=parseCoordinate(parser.getAttributeValue(null,"lat"), "latitude")
+                        lon=parseCoordinate(parser.getAttributeValue(null,"lon"), "longitude");time=null;elevation=null
                     } else if(pointDepth>0 && parser.depth==pointDepth+1 && parser.name in setOf("time","ele")) { field=parser.name;value="" }
                 }
                 X.TEXT, X.CDSECT -> if(field.isNotEmpty() && value.length<80) { value+=parser.text.orEmpty().take(80) }
                 X.END_TAG -> {
                     if(field.isNotEmpty() && parser.depth==pointDepth+1) {
-                        if(field=="time") time=runCatching { Instant.parse(value.trim()).toEpochMilli() }.getOrNull()
+                        if(field=="time") time=parseTimestamp(value)
                         else elevation=value.trim().toDoubleOrNull()?.takeIf { it.isFinite() && it in -15000.0..20000.0 }
                         field=""
                     }

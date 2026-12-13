@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.widget.EditText
 import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.Executors
 
 /** Shared content is untrusted. Resolve only recognized Google Maps HTTPS links. */
@@ -30,35 +29,29 @@ class SharedLocationActivity : Activity() {
         }
     }
 
-    private fun allowed(uri: Uri): Boolean {
-        val host = uri.host?.lowercase() ?: return false
-        return uri.scheme == "https" && (uri.port == -1 || uri.port == 443) &&
-            (host == "maps.app.goo.gl" || (host == "goo.gl" && uri.path.orEmpty().startsWith("/maps")) ||
-             host == "maps.google.com" || ((host == "google.com" || host == "www.google.com") && uri.path.orEmpty().startsWith("/maps")))
-    }
-
     private fun resolve(text: String): String {
         val link = Regex("https://[^\\s<>]+").find(text)?.value?.trimEnd('.', ',', ')')
         if (link == null) {
             require(!text.contains("://"))
             return text.trim().take(500)
         }
-        var uri = Uri.parse(link)
-        require(allowed(uri))
+        var url = SharedLocationUrlPolicy.parseAllowedUrl(link) ?: error("Unsupported shared map URL")
+        var uri = Uri.parse(url.toExternalForm())
         repeat(6) {
             coordinates(uri.toString())?.let { return it }
             for (key in listOf("destination", "query", "q")) {
                 uri.getQueryParameter(key)?.takeIf { it.isNotBlank() && !it.startsWith("http") }?.let { return it.take(500) }
             }
-            val connection = URL(uri.toString()).openConnection() as HttpURLConnection
+            val connection = url.openConnection() as HttpURLConnection
             try {
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = 8000; connection.readTimeout = 8000
                 connection.setRequestProperty("User-Agent", "RideDeck-Android")
                 val code = connection.responseCode
                 if (code in 300..399) {
-                    val next = Uri.parse(URL(URL(uri.toString()), connection.getHeaderField("Location") ?: error("Missing redirect")).toString())
-                    require(allowed(next)); uri = next
+                    val resolved = java.net.URL(url, connection.getHeaderField("Location") ?: error("Missing redirect"))
+                    url = SharedLocationUrlPolicy.parseAllowedUrl(resolved.toExternalForm()) ?: error("Untrusted map redirect")
+                    uri = Uri.parse(url.toExternalForm())
                 } else {
                     require(code == 200)
                     // Do not substitute the map's @camera center for the destination.

@@ -249,6 +249,12 @@ final class DashRideControls {
         clearFrames();
     }
 
+    void dismiss() {
+        refresh.stop();
+        clearFrames();
+        if (dialog.isShowing()) dialog.dismiss();
+    }
+
     void refresh() {
         if (!dialog.isShowing()) return;
         update(host.state());

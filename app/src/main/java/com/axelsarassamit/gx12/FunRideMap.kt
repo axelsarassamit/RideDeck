@@ -24,7 +24,7 @@ internal class FunRideMap(context: Context) : View(context) {
     private var zoom = 10
     private var cx = .5; private var cy = .5
     private var lastX = 0f; private var lastY = 0f
-    private var alive = true
+    @Volatile private var alive = true
     init { contentDescription = "Route map. Drag to move. Use zoom buttons to inspect roads."; setBackgroundColor(0xffcbd6d3.toInt()) }
     private fun x(p: FunPoint) = (p.longitude + 180) / 360
     private fun y(p: FunPoint) = (1 - ln(tan(Math.PI / 4 + Math.toRadians(p.latitude) / 2)) / Math.PI) / 2
@@ -75,7 +75,11 @@ internal class FunRideMap(context: Context) : View(context) {
                 val file=java.io.File(context.cacheDir,"fun-tile-${key.replace('/','_')}.png")
                 val expires=java.io.File(file.path+".expires")
                 val until=runCatching{expires.readText().toLong()}.getOrDefault(file.lastModified()+7*86400000L)
-                if(file.isFile && System.currentTimeMillis()<until) return@runCatching BitmapFactory.decodeFile(file.path)
+                if(file.isFile && System.currentTimeMillis()<until) {
+                    val cached=BitmapFactory.decodeFile(file.path)
+                    if(cached!=null)return@runCatching cached
+                    file.delete();expires.delete()
+                }
                 val c=URL("https://tile.openstreetmap.org/$key.png").openConnection() as HttpURLConnection
                 try { c.connectTimeout=7000;c.readTimeout=7000;c.setRequestProperty("User-Agent","RideDeck/${BuildConfig.VERSION_NAME} (https://github.com/axelsarassamit/RideDeck)")
                     check(c.responseCode==200);val bytes=c.inputStream.use{input->val out=java.io.ByteArrayOutputStream();val buffer=ByteArray(4096);while(true){val n=input.read(buffer);if(n<0)break;check(out.size()+n<=500000);out.write(buffer,0,n)};out.toByteArray()}
@@ -84,7 +88,11 @@ internal class FunRideMap(context: Context) : View(context) {
                     if(!cacheControl.contains("no-store",true)){
                         val seconds=Regex("(?:^|,)\\s*max-age=(\\d+)").find(cacheControl)?.groupValues?.get(1)?.toLongOrNull()
                         val expiry=if(cacheControl.contains("no-cache",true))System.currentTimeMillis()else if(seconds!=null)System.currentTimeMillis()+seconds.coerceAtMost(365*86400L)*1000 else c.expiration.takeIf{it>0}?:System.currentTimeMillis()+7*86400000L
-                        file.writeBytes(bytes);expires.writeText(expiry.toString())
+                        if(FunTileCachePolicy.writeAtomically(file,bytes)) {
+                            val expiryFile=java.io.File(expires.path+".tmp")
+                            runCatching { expiryFile.writeText(expiry.toString());java.nio.file.Files.move(expiryFile.toPath(),expires.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+                            FunTileCachePolicy.prune(file.parentFile ?: context.cacheDir)
+                        }
                     };bitmap
                 } finally { c.disconnect() }
             }.getOrNull()
@@ -109,4 +117,18 @@ internal class FunRideMap(context: Context) : View(context) {
     }
     override fun performClick():Boolean {super.performClick();return true}
     fun close(){alive=false;worker.shutdownNow();tiles.evictAll()}
+}
+
+internal object FunTileCachePolicy {
+    fun writeAtomically(target:java.io.File,bytes:ByteArray):Boolean {
+        val temp=java.io.File(target.parentFile,target.name+".tmp")
+        return runCatching {
+            temp.outputStream().use{it.write(bytes);it.fd.sync()}
+            java.nio.file.Files.move(temp.toPath(),target.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);true
+        }.getOrElse { temp.delete();false }
+    }
+    fun prune(directory:java.io.File,maxTiles:Int=512) {
+        val tiles=directory.listFiles()?.filter{it.isFile && it.name.startsWith("fun-tile-") && it.name.endsWith(".png")}.orEmpty()
+        tiles.sortedByDescending{it.lastModified()}.drop(maxTiles.coerceAtLeast(1)).forEach{tile->tile.delete();java.io.File(tile.path+".expires").delete()}
+    }
 }
